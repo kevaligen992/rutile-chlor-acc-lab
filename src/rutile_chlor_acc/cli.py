@@ -56,6 +56,7 @@ def run_demo_command(count: int = 32, slice_size: int = 7) -> dict[str, Any]:
             "clip_summary": result["clip_summary"],
             "scale_audit": result["scale_audit"],
             "sparger_health": result["sparger_health"],
+            "weight_reconciliation": result["weight_reconciliation"],
             "residuals": result["residuals"],
             "five_mode_parity": result["five_mode_parity"],
         }

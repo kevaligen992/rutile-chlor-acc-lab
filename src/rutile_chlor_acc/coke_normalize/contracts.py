@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
 
 FEATURE_ORDER: tuple[str, ...] = (
@@ -73,13 +73,19 @@ class NormalizedCharge:
     missing_flags: tuple[bool, ...]
     extreme_flags: tuple[bool, ...]
     target_conversion: float
-    raw_tio2_grade_pct: float
-    raw_coke_ratio: float
-    raw_bed_temp_c: float
-    raw_sparger_dp_kpa: float
-    raw_cl2_gauge_kpa: float
-    raw_cl2_vel_mps: float
+    # Raw physical readings are preserved as None when the source channel is
+    # missing / sentinel / non-finite so safety adjudication never confuses an
+    # imputed nominal value with a measured observation.
+    raw_tio2_grade_pct: Optional[float]
+    raw_coke_ratio: Optional[float]
+    raw_bed_temp_c: Optional[float]
+    raw_sparger_dp_kpa: Optional[float]
+    raw_cl2_gauge_kpa: Optional[float]
+    raw_cl2_vel_mps: Optional[float]
     prev_bed_temp_c: float | None = None
+    #: Safety-watch channel names that were unavailable for this slot, in the
+    #: canonical watch-channel order used by sparger_watch adjudication.
+    sensor_missing: tuple[str, ...] = field(default_factory=tuple)
 
     def missing_count(self) -> int:
         return sum(1 for flag in self.missing_flags if flag)

@@ -138,6 +138,18 @@ def _fallback_raw(value: Optional[float], default: float, sentinels: tuple[float
     return default if _is_sentinel_or_missing(value, sentinels) else float(value)  # type: ignore[arg-type]
 
 
+def _raw_observation(value: Optional[float], sentinels: tuple[float, ...]) -> Optional[float]:
+    """Return the finite raw observation, or ``None`` for missing/sentinel/non-finite input."""
+    if _is_sentinel_or_missing(value, sentinels):
+        return None
+    return float(value)  # type: ignore[arg-type]
+
+
+#: Physical screening channels carried into sparger_watch missing-data adjudication.
+#: The canonical order is defined by sparger_watch.contracts.SAFETY_WATCH_CHANNELS;
+#: adjudication re-orders the declared missing set against the active rule anyway.
+
+
 def normalize_charge_slot(slot: FeedSlot, schema: NormalizationSchema) -> NormalizedCharge:
     """Normalize one canonical feed slot with sentinel masking and scale guarding."""
     fmap = slot.charge.to_feature_map()
@@ -166,6 +178,20 @@ def normalize_charge_slot(slot: FeedSlot, schema: NormalizationSchema) -> Normal
     target = slot.charge.ticl4_conversion
     safe_target = 0.0 if (target is None or not math.isfinite(target)) else float(target)
     prev_temp = slot.charge.prev_bed_temp_c
+
+    # Missingness of the four physical safety-watch channels is preserved as an
+    # explicit credential; nominal imputation must never feed safety adjudication.
+    watch_raw_values: tuple[tuple[str, Optional[float]], ...] = (
+        ("bed_temp_c", slot.charge.bed_temp_c),
+        ("sparger_dp_kpa", slot.charge.sparger_dp_kpa),
+        ("cl2_gauge_kpa", slot.charge.cl2_gauge_kpa),
+        ("chlorine_vel_mps", slot.charge.chlorine_vel_mps),
+    )
+    sensor_missing = tuple(
+        name for name, raw_val in watch_raw_values
+        if _is_sentinel_or_missing(raw_val, schema.sentinels)
+    )
+
     return NormalizedCharge(
         canonical_key=slot.canonical_key,
         sort_tuple=slot.sort_tuple,
@@ -176,13 +202,14 @@ def normalize_charge_slot(slot: FeedSlot, schema: NormalizationSchema) -> Normal
         missing_flags=tuple(missing_flags),
         extreme_flags=tuple(extreme_flags),
         target_conversion=safe_target,
-        raw_tio2_grade_pct=_fallback_raw(slot.charge.tio2_grade_pct, 92.4, schema.sentinels),
-        raw_coke_ratio=_fallback_raw(slot.charge.coke_rutile_ratio(), 0.245, schema.sentinels),
-        raw_bed_temp_c=_fallback_raw(slot.charge.bed_temp_c, 965.0, schema.sentinels),
-        raw_sparger_dp_kpa=_fallback_raw(slot.charge.sparger_dp_kpa, 24.0, schema.sentinels),
-        raw_cl2_gauge_kpa=_fallback_raw(slot.charge.cl2_gauge_kpa, 118.0, schema.sentinels),
-        raw_cl2_vel_mps=_fallback_raw(slot.charge.chlorine_vel_mps, 0.34, schema.sentinels),
+        raw_tio2_grade_pct=_raw_observation(slot.charge.tio2_grade_pct, schema.sentinels),
+        raw_coke_ratio=_raw_observation(slot.charge.coke_rutile_ratio(), schema.sentinels),
+        raw_bed_temp_c=_raw_observation(slot.charge.bed_temp_c, schema.sentinels),
+        raw_sparger_dp_kpa=_raw_observation(slot.charge.sparger_dp_kpa, schema.sentinels),
+        raw_cl2_gauge_kpa=_raw_observation(slot.charge.cl2_gauge_kpa, schema.sentinels),
+        raw_cl2_vel_mps=_raw_observation(slot.charge.chlorine_vel_mps, schema.sentinels),
         prev_bed_temp_c=None if _is_sentinel_or_missing(prev_temp, schema.sentinels) else prev_temp,
+        sensor_missing=sensor_missing,
     )
 
 

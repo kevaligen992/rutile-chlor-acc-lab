@@ -14,18 +14,240 @@ from rutile_chlor_acc.chlor_charge.service import (
 )
 from rutile_chlor_acc.coke_normalize.contracts import NormalizationSchema, NormalizedCharge
 from rutile_chlor_acc.coke_normalize.service import fit_versioned_schema, normalize_slot_batch
-from rutile_chlor_acc.reactor_fold.service import fold_normalized_charges, fold_scalar_series, merge_shard_states
-from rutile_chlor_acc.sparger_watch.contracts import ReactorSafetyRule
+from rutile_chlor_acc.reactor_fold.contracts import FIXED_POINT_SCALE, WEIGHT_SCALE, FoldEnvelope
+from rutile_chlor_acc.reactor_fold.service import (
+    fold_normalized_charges, fold_scalar_series, merge_shard_states, to_weight_fixed,
+)
+from rutile_chlor_acc.sparger_watch.contracts import ReactorSafetyRule, ShardHealthReport
 from rutile_chlor_acc.sparger_watch.service import evaluate_charge_batch, weights_map_from_report
 from rutile_chlor_acc.titania_repo.contracts import OptimisticLockConflict
 from rutile_chlor_acc.titania_repo.service import TitaniaRepository
-from rutile_chlor_acc.yield_advance.contracts import AdvanceConfig, YieldModelState
+from rutile_chlor_acc.yield_advance.contracts import AdvanceConfig, GradBuffer, YieldModelState
 from rutile_chlor_acc.yield_advance.service import (
     accumulate_microbatch_grads, apply_grad_buffer, build_empty_grad_buffer,
     build_initial_model, merge_grad_buffers, predict_conversion,
 )
 
-from .contracts import FaultReplayOutcome, FiveModeParityReport, ModeSnapshot, PerfBenchReport, ResidualAudit
+from .contracts import (
+    FaultReplayOutcome, FiveModeParityReport, ModeSnapshot, PerfBenchReport, ResidualAudit,
+    WeightReconciliation,
+)
+
+WEIGHT_RECON_TOL = 1e-9
+
+
+def _buffer_accounting_core(buf: GradBuffer) -> tuple[object, ...]:
+    """Exact integer/count fingerprint of a gradient buffer including reset events."""
+    return (
+        buf.recipe_version,
+        buf.grad_w_fp,
+        buf.grad_b_fp,
+        buf.loss_sum_fp,
+        buf.weight_fp,
+        buf.active_count,
+        buf.padded_skipped,
+        buf.blocked_skipped,
+        tuple(buf.reset_events),
+    )
+
+
+def reconcile_weight_accounting(
+    *,
+    health: ShardHealthReport,
+    weights_by_key: Mapping[str, float],
+    fold_env: FoldEnvelope,
+    advance: Any,
+    residual: ResidualAudit,
+    micro_buffer: Optional[GradBuffer] = None,
+    whole_batch_buffer: Optional[GradBuffer] = None,
+    tolerance: float = WEIGHT_RECON_TOL,
+) -> WeightReconciliation:
+    """Cross-check screening weights, fixed-point fold, gradient buffer, and residual books.
+
+    The micro-batch path and the one-shot whole-batch accumulation are compared by
+    their exact fixed-point cores; recipe-version reset segments are closed via the
+    audit events carried on the advance receipt.
+    """
+    decision_sum = sum(float(item.weight) for item in health.decisions)
+    wmap_sum = sum(float(weight) for weight in weights_by_key.values())
+    fold_state = fold_env.merged_state
+    fold_weight_fp = int(fold_state.weight_fp)
+    quantized_decision_fp = sum(to_weight_fixed(float(item.weight)) for item in health.decisions)
+    fold_weight_sum = fold_weight_fp / WEIGHT_SCALE
+    reset_discarded_sum = sum(float(event.discarded_weight) for event in advance.reset_events)
+    positive_weight_active = health.full_weight_count + health.damped_count
+
+    def _close(left: float, right: float) -> bool:
+        return math.isclose(left, right, rel_tol=1e-12, abs_tol=tolerance)
+
+    screening_books_consistent = (
+        _close(decision_sum, wmap_sum)
+        and fold_weight_fp == quantized_decision_fp
+        and _close(decision_sum, fold_weight_sum)
+        and fold_state.active_count == positive_weight_active
+        and residual.active_count == positive_weight_active
+        and _close(residual.total_weight, decision_sum)
+    )
+    version_reset_closure_consistent = _close(
+        reset_discarded_sum + float(advance.total_weight), decision_sum
+    )
+
+    micro_whole_match: Optional[bool] = None
+    if micro_buffer is not None and whole_batch_buffer is not None:
+        micro_whole_match = (
+            _buffer_accounting_core(micro_buffer) == _buffer_accounting_core(whole_batch_buffer)
+        )
+
+    notes: list[str] = []
+    if not screening_books_consistent:
+        notes.append("screening_weight_books_mismatch")
+    if not version_reset_closure_consistent:
+        notes.append("recipe_reset_weight_closure_mismatch")
+    if micro_whole_match is False:
+        notes.append("microbatch_whole_batch_buffer_mismatch")
+
+    return WeightReconciliation(
+        decision_weight_sum=decision_sum,
+        wmap_weight_sum=wmap_sum,
+        fold_active_count=fold_state.active_count,
+        fold_weight_sum=fold_weight_sum,
+        fold_weight_fp=fold_weight_fp,
+        quantized_decision_weight_fp=quantized_decision_fp,
+        residual_active_count=residual.active_count,
+        residual_weight_sum=residual.total_weight,
+        advance_active_count=int(advance.active_count),
+        advance_weight_sum=float(advance.total_weight),
+        reset_discarded_weight_sum=reset_discarded_sum,
+        micro_whole_buffer_match=micro_whole_match,
+        screening_books_consistent=screening_books_consistent,
+        version_reset_closure_consistent=version_reset_closure_consistent,
+        weight_totals_consistent=(
+            screening_books_consistent
+            and version_reset_closure_consistent
+            and micro_whole_match is not False
+        ),
+        tolerance=tolerance,
+        notes=tuple(notes),
+    )
+
+
+def run_missing_sensor_boundary_checks(
+    schema: NormalizationSchema, rule: ReactorSafetyRule
+) -> tuple[bool, dict[str, Any]]:
+    """Deterministic replay of the missing-data adjudication boundary credentials."""
+    base_ts = 1_745_000_000_000
+    policy = WindowPolicy(base_ts - 60_000, base_ts + 1_000_000)
+
+    def _case(seq: int, **overrides: object) -> ChlorinatorCharge:
+        data: dict[str, Any] = dict(
+            furnace_id="CLF-09",
+            campaign_id="CMP-MISSING-BOUNDARY",
+            cycle_ts_ms=base_ts + seq * 1_000,
+            charge_seq=seq,
+            ore_kg=1200.0,
+            coke_kg=294.0,
+            cl2_gauge_kpa=118.0,
+            bed_temp_c=965.0,
+            o2_cl2_ratio=0.068,
+            tio2_grade_pct=92.4,
+            chlorine_vel_mps=0.34,
+            sparger_dp_kpa=24.0,
+            ticl4_conversion=0.918,
+            recipe_version=schema.recipe_version,
+            prev_bed_temp_c=962.0,
+        )
+        data.update(overrides)
+        return ChlorinatorCharge(**data)
+
+    cases = [
+        # Full multi-probe + DP bundle blackout (no prior temp either).
+        _case(101, bed_temp_c=None, sparger_dp_kpa=None, cl2_gauge_kpa=None,
+              chlorine_vel_mps=None, prev_bed_temp_c=None),
+        # Hot furnace, only the current bed temperature is missing; previous reading is 1085.
+        _case(102, bed_temp_c=None, prev_bed_temp_c=1085.0),
+        # Routine single-channel DP dropout on an otherwise healthy charge.
+        _case(103, sparger_dp_kpa=None),
+        # Sentinel-coded single channel loss must be treated as missing, not a violation.
+        _case(104, cl2_gauge_kpa=-999.0),
+    ]
+    slots, _ = ingest_charge_batch(cases, policy)
+    normed, _ = normalize_slot_batch(slots, schema)
+    report = evaluate_charge_batch(normed, rule)
+    wmap = weights_map_from_report(report)
+
+    def _decision_for_seq(seq: int) -> Any:
+        suffix = f"|{seq:08d}"
+        for decision in report.decisions:
+            if decision.canonical_key.endswith(suffix):
+                return decision
+        raise KeyError(seq)
+
+    d_blackout = _decision_for_seq(101)
+    d_hot_missing_bed = _decision_for_seq(102)
+    d_dp_missing = _decision_for_seq(103)
+    d_cl2_sentinel = _decision_for_seq(104)
+
+    model = build_initial_model(schema.recipe_version, len(schema.feature_order))
+    _, w_sum, _, _, _ = _eval_weighted_residuals(model, normed, wmap)
+    folded = fold_normalized_charges(normed, "missing-boundary", schema.recipe_version, wmap)
+
+    checks = {
+        "blackout_verdict_and_zero_weight": (
+            d_blackout.verdict == "sensor_blackout" and d_blackout.weight == 0.0
+            and "sensor_bundle_blackout" in d_blackout.reasons
+            and report.blackout_count == 1
+            and wmap[d_blackout.canonical_key] == 0.0
+        ),
+        "blackout_evidence_credential": (
+            len(report.missing_data_evidence) == 4
+            and any(
+                ev.canonical_key == d_blackout.canonical_key
+                and ev.disposition == "sensor_blackout"
+                and ev.missing_count == 4
+                and ev.blackout_threshold == rule.sensor_blackout_min_missing
+                and ev.rule_revision == rule.rule_revision
+                for ev in report.missing_data_evidence
+            )
+            and report.missing_policy["sensor_blackout_min_missing"] == rule.sensor_blackout_min_missing
+        ),
+        "single_bed_missing_no_fabricated_spike": (
+            d_hot_missing_bed.weight == 1.0
+            and d_hot_missing_bed.verdict != "blocked_fault"
+            and "thermocouple_spike" not in d_hot_missing_bed.reasons
+            and "bed_temp_out_of_bounds" not in d_hot_missing_bed.reasons
+            and d_hot_missing_bed.missing_channels == ("bed_temp_c",)
+            and report.single_missing_count >= 3
+        ),
+        "single_dp_missing_skips_dp_check": (
+            d_dp_missing.weight == 1.0 and d_dp_missing.verdict == "healthy"
+            and not any(code.startswith("sparger_") for code in d_dp_missing.reasons)
+            and d_dp_missing.missing_channels == ("sparger_dp_kpa",)
+        ),
+        "sentinel_single_channel_is_missing": (
+            d_cl2_sentinel.weight == 1.0
+            and "cl2_pressure_violation" not in d_cl2_sentinel.reasons
+            and d_cl2_sentinel.missing_channels == ("cl2_gauge_kpa",)
+        ),
+        "blackout_excluded_from_fold_and_residual_books": (
+            folded.active_count == 3
+            and folded.weight_fp == 3 * 10**9
+            and abs(folded.weight_fp / 10**9 - 3.0) < 1e-12
+            and abs(w_sum - 3.0) < 1e-12
+        ),
+    }
+    details = {
+        "checks": checks,
+        "rule_revision": report.rule_revision,
+        "missing_policy": report.missing_policy,
+        "blackout_count": report.blackout_count,
+        "single_missing_count": report.single_missing_count,
+        "decisions": [item.as_dict() for item in report.decisions],
+        "evidence": [item.as_dict() for item in report.missing_data_evidence],
+        "fold_active_count": folded.active_count,
+        "fold_weight_sum": folded.weight_fp / 10**9,
+        "residual_weight_sum": w_sum,
+    }
+    return all(checks.values()), details
 
 
 def _eval_weighted_residuals(
@@ -252,6 +474,7 @@ def run_fault_replay_suite(
 
     norm_all, _ = normalize_slot_batch(slots, active_schema)
     health = evaluate_charge_batch(norm_all, active_rule)
+    missing_ok, missing_details = run_missing_sensor_boundary_checks(active_schema, active_rule)
 
     repo = TitaniaRepository(":memory:")
     try:
@@ -268,10 +491,16 @@ def run_fault_replay_suite(
     finally:
         repo.close()
 
+    sparger_scenario_ok = (
+        health.blocked_count >= 2
+        and health.natural_rutile_preserved_count >= 1
+        and missing_ok
+    )
+
     return [
         FaultReplayOutcome("five_mode_batch_invariance", parity.parity_passed, {"max_weight_diff": parity.max_weight_diff, "all_digests_identical": parity.all_digests_identical}),
         FaultReplayOutcome("large_offset_second_moment", var_err == 0.0, {"computed_variance": shifted_stats.variance, "expected_variance": 2.0, "abs_error": var_err}),
         FaultReplayOutcome("recipe_version_buffer_reset", buf.recipe_version == "rcp-2026.05-v2" and len(buf.reset_events) == 1 and buf.active_count == 4, {"final_version": buf.recipe_version, "reset_events": len(buf.reset_events)}),
-        FaultReplayOutcome("sparger_safety_and_natural_rutile", health.blocked_count >= 2 and health.natural_rutile_preserved_count >= 1, health.as_dict()),
+        FaultReplayOutcome("sparger_safety_and_natural_rutile", sparger_scenario_ok, {**health.as_dict(), "missing_sensor_boundary": missing_details}),
         FaultReplayOutcome("sqlite_idempotency_lock_and_retract", repo_ok, {"idempotent_replay": c1_dup.idempotent_replay, "optimistic_conflict_caught": conflict_caught, "post_retract_revision": retract.checkpoint.revision}),
     ]

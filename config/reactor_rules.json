@@ -18,6 +18,13 @@
     "blockage_damping_weight": 0.15,
     "natural_rutile_min_grade_pct": 94.5,
     "natural_rutile_max_conversion": 0.992,
-    "natural_rutile_min_coke_ratio": 0.175
+    "natural_rutile_min_coke_ratio": 0.175,
+    "sensor_watch_channels": [
+      "bed_temp_c",
+      "sparger_dp_kpa",
+      "cl2_gauge_kpa",
+      "chlorine_vel_mps"
+    ],
+    "sensor_blackout_min_missing": 2
   }
 }

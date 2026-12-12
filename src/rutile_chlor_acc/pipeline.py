@@ -13,7 +13,9 @@ from .chlor_charge.contracts import ChlorinatorCharge, WindowPolicy
 from .chlor_charge.service import ingest_charge_batch, parse_charge_dict, slice_canonical_microbatches
 from .coke_normalize.contracts import NormalizationSchema
 from .coke_normalize.service import load_schema_from_file, normalize_slot_batch
-from .conv_bench.service import audit_conversion_residuals, verify_five_mode_parity
+from .conv_bench.service import (
+    audit_conversion_residuals, reconcile_weight_accounting, verify_five_mode_parity,
+)
 from .reactor_fold.service import fold_normalized_charges, merge_shard_states
 from .sparger_watch.contracts import ReactorSafetyRule
 from .sparger_watch.service import (
@@ -139,6 +141,20 @@ class ChlorinatorPipeline:
         adv = apply_grad_buffer(pre_model, buf, self._advance_cfg)
         residuals = audit_conversion_residuals(pre_model, adv.updated_model, normalized, wmap)
 
+        # Independent one-shot whole-batch accumulation proves the per-microbatch
+        # carried buffer is book-identical; the reconciler closes screening weights,
+        # fixed-point fold totals, gradient totals, residuals, and version resets.
+        whole_batch_buf = accumulate_microbatch_grads(pre_model, normalized, None, wmap)
+        weight_reconciliation = reconcile_weight_accounting(
+            health=health,
+            weights_by_key=wmap,
+            fold_env=fold_env,
+            advance=adv,
+            residual=residuals,
+            micro_buffer=buf,
+            whole_batch_buffer=whole_batch_buf,
+        )
+
         commit = self._repo.commit_checkpoint_atomic(
             idempotency_key=idempotency_key or f"align-{uuid.uuid4().hex[:12]}",
             shard_id=shard_id or f"shard-{uuid.uuid4().hex[:10]}",
@@ -150,6 +166,9 @@ class ChlorinatorPipeline:
                 "window_start_ms": policy.window_start_ms,
                 "window_end_ms": policy.window_end_ms,
                 "slice_size": eff_slice,
+                # Durable reviewable credential: per-charge verdicts, missing-channel
+                # evidence, boundary policy revision, and weight map outcomes.
+                "sparger_health": health.as_dict(),
             },
         )
         response: dict[str, Any] = {
@@ -160,6 +179,7 @@ class ChlorinatorPipeline:
             "clip_summary": clip_summary.as_dict(),
             "scale_audit": scale_audit.as_dict(),
             "sparger_health": health.as_dict(),
+            "weight_reconciliation": weight_reconciliation.as_dict(),
             "fold_summary": fold_env.as_dict(),
             "advance": adv.as_dict(),
             "residuals": residuals.as_dict(),

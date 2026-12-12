@@ -38,6 +38,26 @@
 - 平滑降权（`weight = 0.15`）：分布板压差处于 `(44.2, 52.0]` kPa 区间（轻度结垢），或低品位原料出现异常偏高转化率。
 - 天然金红石长尾保留（`weight = 1.0`，`verdict = "natural_rutile_preserved"`）：当 `tio2_grade_pct >= 94.5` 且转化率在 `(0.955, 0.992]` 或焦矿比在 `[0.175, 0.205)` 区间内且无物理故障时，全权重保留。
 
+### 1.4 缺测处置边界与可复核凭据 (`sparger_watch`)
+
+筛查覆盖四个物理安全通道（规范名固定为 `bed_temp_c`、`sparger_dp_kpa`、`cl2_gauge_kpa`、`chlorine_vel_mps`）。源值为 `None`、`NaN/Inf` 或命中 `feedstock_bounds.json` 哨兵列表时，该通道判定为缺测；归一化层不再用名义均值（965 ℃ / 24 kPa / 118 kPa / 0.34 m/s）伪造安全筛查输入，`NormalizedCharge.raw_*` 相应字段保留 `None` 并在 `sensor_missing` 中显式登记。
+
+裁定边界由 `ReactorSafetyRule` 与 `config/reactor_rules.json -> sparger_safety` 中的以下参数锁定，可经 `POST /chlorinator/rules` 热更新并随 `rule_revision` 留痕：
+
+| 参数 | 默认 | 含义 |
+| --- | --- | --- |
+| `sensor_watch_channels` | 四个安全通道 | 参与缺测计数的通道及证据顺序 |
+| `sensor_blackout_min_missing` | `2` | 同时缺测通道数达到该阈值即判定传感器失明 |
+
+处置规则（`adjudicate_charge`，逐釜纯函数、与切片/分片/顺序无关）：
+
+1. **多路同时失联（`missing_count >= sensor_blackout_min_missing`）**：`verdict = "sensor_blackout"`、`weight = 0.0`，原因码含 `sensor_bundle_blackout` 与逐通道 `missing_channel:<channel>`。该釜次不进入权重映射、定点折叠矩、梯度累加、检查点权重合计与残差对账（fold/advance/residual 三处计数与权重合计均不含它），但记录仍保留在报告与台账载荷中。
+2. **单通道缺测（`missing_count == 1`）**：按缺失处理——跳过依赖该通道的物理判定（例如当前床温缺测时绝不以 965 ℃ 补值与 `prev_bed_temp_c` 比较，因此不会凭空产生 `thermocouple_spike`；压差缺测时跳过堵塞/结垢判定）。其余通道全部通过时维持 `verdict = "healthy"`、`weight = 1.0`，避免严拦误丢正常样本；缺测通道写入 `WatchDecision.missing_channels`。
+3. **零通道缺测**：与既有物理规则逐位一致。
+4. 阈值上调至 `3` 等高于默认值时，2 通道缺测降级为 `disposition = "multi_channel_missing_degraded"` 仍参与计算；阈值下调至 `1` 时单通道缺测即按失明排除。边界可配置但默认值保证“多路失联必排除、单路缺测不误杀”。
+
+可复核凭据：`ShardHealthReport` 在原有计数外新增 `blackout_count`、`single_missing_count`、`missing_policy`（边界参数快照）与 `missing_data_evidence`（每有效釜次一条 `MissingChannelEvidence`，含规范键、炉号、`disposition`、缺测/在测通道、缺测数、阈值、裁定结论、权重、原因码与 `rule_revision`）；`as_dict()` 同时输出全部 `decisions`。`POST /chlorinator/charges/align` 响应的 `sparger_health` 携带上述凭据，`weight_reconciliation` 给出四本账交叉核对（决策权重和 ↔ 权重映射和 ↔ `10^9` 定点 fold 整数权重 ↔ 残差对账权重和；微批承载缓冲与一次性整批缓冲的精确整数核一致；换版重置段按 `VersionResetRecord.discarded_weight` 闭环）。同一 `sparger_health` 快照写入 SQLite `shard_ledger.shard_payload_json`，撤回重放时由原始载荷确定性重算。`fault-replay` 的 `sparger_safety_and_natural_rutile` 场景内置该边界的六组断言。
+
 ## 2. HTTP API 规范
 
 所有接口返回 `application/json; charset=utf-8`。
